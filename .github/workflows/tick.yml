@@ -1,0 +1,94 @@
+# Paper-trader fallback: GitHub Actions every 5 minutes + GitHub Pages.
+#
+# What it does per run:
+#   1. restores the paper-trading state from the gh-pages branch (public/data),
+#   2. restores the shipped models + universe (engine/assets),
+#   3. rebuilds candle caches via the public Binance REST API (cold runner),
+#   4. runs one engine tick (picks, exits, watchlist, equity),
+#   5. builds the static site (light theme, no API routes),
+#   6. publishes everything to the gh-pages branch.
+#
+# Honest limits (vs the Oracle primary):
+#   - GitHub cron is "every 5 minutes, best effort": runs can start 5-15 min
+#     late and occasionally be skipped; a queued run waits, it does not stack.
+#   - Each run is stateless: caches are rebuilt from REST each time (~3-6 min).
+#   - Models are frozen copies (no monthly retraining here). To refresh them,
+#     retrain on your machine / the VPS and commit new engine/assets files.
+#   - Same paper money, same strategy rules, same JSON state.
+
+name: tick
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: tick
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: engine/requirements.txt
+
+      - name: install engine deps
+        run: pip install -r engine/requirements.txt
+
+      - name: restore paper state from gh-pages
+        run: |
+          git fetch origin gh-pages --depth=1 || true
+          if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
+            git worktree add /tmp/ghpages origin/gh-pages
+            mkdir -p public/data engine/state
+            for f in state.json trades.json engine_log.jsonl picks_daily.json watchlist_hourly.json; do
+              [ -f "/tmp/ghpages/data/$f" ] && cp "/tmp/ghpages/data/$f" public/data/ || true
+            done
+            for f in state.json trades.json; do
+              [ -f "public/data/$f" ] && cp "public/data/$f" engine/state/ || true
+            done
+            echo "state restored"
+          else
+            echo "first run: empty state"
+          fi
+
+      - name: install shipped models + universe, rebuild caches
+        run: python3 engine/gh_prep.py --coldstart
+
+      - name: run one engine tick
+        run: PT_ROOT=$GITHUB_WORKSPACE python3 engine/run_tick.py
+
+      - name: setup bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: build static site (export mode)
+        env:
+          NEXT_OUTPUT: export
+          NEXT_PUBLIC_STATIC: "1"
+        run: |
+          rm -rf src/app/api/tick          # POST route handlers can't be exported
+          rm -rf .next
+          bun install
+          bunx --bun next build
+          ls out/ | head
+
+      - name: publish to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: out
+          force_orphan: true
+          commit_message: "engine tick ${{ github.run_number }}"

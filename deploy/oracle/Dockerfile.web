@@ -1,0 +1,34 @@
+# ---- Pump Paper Trader: web image (Next.js standalone) ----
+# The built app lives in /opt/web; the repo is mounted at /app for the
+# /api/tick route to spawn the Python engine against live state.
+FROM oven/bun:1 AS deps
+WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+
+FROM oven/bun:1 AS build
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+RUN bunx --bun next build
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl tini python3 python3-pip ca-certificates && rm -rf /var/lib/apt/lists/*
+
+# python deps so /api/tick can spawn the engine directly
+COPY engine/requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt
+
+WORKDIR /opt/web
+COPY --from=build /app/.next/standalone ./
+COPY --from=build /app/public ./public
+
+# engine code shipped in the image; the compose volume overlays it with the repo
+COPY engine /app/engine
+COPY data/features_daily_list.json /app/data/features_daily_list.json
+
+ENV PT_ROOT=/app NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 PYTHONUNBUFFERED=1
+EXPOSE 3000
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "/opt/web/server.js"]

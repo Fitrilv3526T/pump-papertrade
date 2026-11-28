@@ -1,0 +1,42 @@
+services:
+  engine:
+    build:
+      context: ../..
+      dockerfile: deploy/oracle/Dockerfile.engine
+    image: pumptrader/engine
+    restart: unless-stopped
+    volumes:
+      - ../..:/app            # whole repo incl. engine/state, public/data, data/pool_parts
+    environment:
+      - PT_ROOT=/app
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/oracle/Dockerfile.web
+    image: pumptrader/web
+    restart: unless-stopped
+    volumes:
+      - ../..:/app            # shares engine state files for /api/tick
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - engine
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - ../../public/data:/srv/data:ro
+    depends_on:
+      - web
+
+volumes:
+  caddy_data:
+  caddy_config:
